@@ -48,8 +48,12 @@ def _arg_summary(args: object) -> str:
 
 
 def render_banner(console, workspace, model, thread_id, docker_status) -> None:
+    workspace = Path(workspace)
+    checkpoint_file = workspace / "checkpoints.sqlite"
+    chroma_dir = workspace / ".codex" / "chroma"
+    rag_status = "ready" if chroma_dir.is_dir() else "created on first RAG search"
     try:
-        app_version = version("project2")
+        app_version = version("codex-agent")
     except PackageNotFoundError:
         app_version = "dev"
     if isinstance(docker_status, dict) and docker_status.get("available"):
@@ -58,21 +62,22 @@ def render_banner(console, workspace, model, thread_id, docker_status) -> None:
             style=SUCCESS,
         )
     else:
-        error = (docker_status.get("error") if isinstance(docker_status, dict)
-                 else None)
-        detail = f" — {error}" if error else ""
-        docker = Text(
-            f"Docker unavailable{detail}; start Docker Desktop", style=WARNING
-        )
+        docker = Text("Docker unavailable · start Docker Desktop", style=WARNING)
     body = Group(
-        Text(f"Coding agent  v{app_version}", style="bold bright_white"),
         Text(f"Workspace  {workspace}"),
         Text(f"Model      {model}"),
-        Text(f"Thread     {thread_id}"),
+        Text(f"SQLite     {checkpoint_file}", style=MUTED),
+        Text(f"Chroma RAG {chroma_dir} · {rag_status}", style=MUTED),
         docker,
     )
     console.print(
-        Panel(body, title="codex-agent", border_style="cyan", box=box.ROUNDED)
+        Panel(
+            body,
+            title=f"Codex Agent · v{app_version}",
+            border_style="cyan",
+            box=box.ROUNDED,
+            padding=(0, 1),
+        )
     )
     console.print("Type a task, /help for commands, Ctrl+C to cancel.", style=MUTED)
 
@@ -193,7 +198,7 @@ def render_tool_card(
         Panel(
             Group(*parts),
             border_style=ERROR if is_error else "grey50",
-            box=box.SQUARE,
+            box=box.ROUNDED,
             padding=(0, 1),
         )
     )
@@ -203,7 +208,7 @@ def render_error(console, title, message, suggestion=None, debug=False) -> None:
     body = Text(_lines(message, 15), style=ERROR)
     if suggestion:
         body.append("\n" + suggestion, style=MUTED)
-    console.print(Panel(body, title=title, border_style=ERROR, box=box.SQUARE))
+    console.print(Panel(body, title=title, border_style=ERROR, box=box.ROUNDED))
 
 
 def render_help(console) -> None:

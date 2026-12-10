@@ -2,12 +2,33 @@
 
 Codex Agent is a terminal coding assistant for an existing project. It uses OpenRouter or an Ollama model, gives the agent workspace-scoped file tools, and runs project commands in a Docker sandbox.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    User --> CLI[Terminal CLI]
+    CLI --> Agent[Deep Agents coding agent]
+    Agent --> MCP[Workspace MCP server]
+    Agent --> Chat[Ollama or OpenRouter]
+    Agent --> Checkpoints[SQLite checkpoints]
+    Agent --> RAG[Chroma code index]
+    MCP --> Files[Workspace files]
+    MCP --> Docker[Docker sandbox]
+    RAG --> Embeddings[Ollama embeddings]
+```
+
+SQLite stores conversation checkpoints. Chroma stores embeddings only for source and documentation files selected for a particular retrieval query.
+
+The terminal banner shows both storage locations for the active workspace: `checkpoints.sqlite` for SQLite and `.codex/chroma` for the Chroma RAG index. Chroma is initialized the first time a RAG search runs; its location is shown from startup so the user can see where retrieval data will be stored.
+
 ## Features
 
 - Reads, searches, writes, and renames files in the selected workspace.
 - Streams responses and tool activity in a Rich terminal interface.
 - Runs supported language files and project commands in a resource-limited Docker container.
-- Saves conversation checkpoints in `checkpoints.sqlite` inside the workspace.
+- Saves LangGraph conversation checkpoints in `checkpoints.sqlite` inside the workspace.
+- Retrieves semantically relevant project code with Chroma vector search, storing its index separately in `.codex/chroma`.
+- Finds relevant workspace images and uses Ollama `moondream:1.8b` to return visual descriptions and visible text when needed.
 - Supports OpenRouter and local or remote Ollama servers.
 - Can search and read web pages with Tavily when configured.
 - Uses focused specialist agents when useful:
@@ -32,10 +53,12 @@ The workspace MCP server provides:
 - Package installation for Python, npm, Go, Cargo, and Maven ecosystems. Installed tools and package caches persist in Docker volumes.
 - Standard tests, lint, formatting, type, build, and dependency security checks.
 - Read-only Git status, diff, branch, and log inspection.
+- `search_codebase_rag` indexes only the selected relevant files (up to 12 per call), then returns a small set of semantically relevant chunks from those files.
+- `workspace_list_images` finds image files by workspace directory; `inspect_image` sends only the selected image to the configured Ollama vision model and returns its description as agent context.
 - Dependency and safe environment inspection, plus Ollama model discovery.
 - Tavily web search and page extraction when `TAVILY_API_KEY` is configured.
 
-Docker commands use bridge networking by default, so code running in the sandbox can access the network. Interactive browser control, database access, deployment, and authenticated API tools are not configured.
+Docker commands use bridge networking by default, so code running in the sandbox can access the network. Interactive browser control, direct database query tools, deployment, and authenticated API tools are not configured.
 
 ## Requirements
 
@@ -133,12 +156,28 @@ Set these values in `.env`:
 
 ```dotenv
 MODEL_PROVIDER=ollama
+OLLAMA_OPENROUTER_FALLBACK=false
 OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=qwen3:8b
+OLLAMA_NUM_CTX=16384
 OLLAMA_CHAT_MODEL=qwen3:8b
+OLLAMA_EMBEDDING_MODEL=embeddinggemma-2:740m
+OLLAMA_VISION_MODEL=moondream:1.8b
 ```
 
-`OLLAMA_BASE_URL` is the Ollama API root. `OLLAMA_MODEL` selects the chat model; `OLLAMA_CHAT_MODEL` is used when `OLLAMA_MODEL` contains a full `/api/tags` URL or when a fallback model is needed.
+`OLLAMA_BASE_URL` is the Ollama API root. `OLLAMA_MODEL` selects the chat model; `OLLAMA_CHAT_MODEL` is used when `OLLAMA_MODEL` contains a full `/api/tags` URL or when the app needs an Ollama fallback model.
+
+`OLLAMA_NUM_CTX` sets the context window sent with Ollama chat requests. It defaults to `16384` tokens so the system prompt, MCP tool schemas, and conversation fit together. Larger values need more server memory; lower it if the model cannot load, or raise it if your model and server have enough memory. Restart the agent after changing it. Ollama's model must support the requested context size.
+
+The agent first searches the workspace to choose candidate files, then passes only those paths to `search_codebase_rag`. Each call indexes at most 12 selected files and returns up to 6 relevant chunks, with at most 2 chunks per file. It rejects `.env` files, generated or vendor folders, and dependency lockfiles; it does not crawl the full project for RAG.
+
+The first `search_codebase_rag` call uses the embedding model configured by `OLLAMA_EMBEDDING_MODEL` from that same Ollama server. This project defaults to `embeddinggemma-2:740m`; pull it on the Kaggle Ollama host before using code RAG.
+
+When a task needs information from an image in the workspace, the agent finds candidate images with `workspace_list_images` and calls `inspect_image` only for the relevant file. The tool sends the image bytes to the configured Ollama server and returns a text description for the coding model. It defaults to `moondream:1.8b`; set `OLLAMA_VISION_MODEL` to change it. Pull the model on the same Ollama server with `ollama pull moondream:1.8b`. Image inspection supports PNG, JPEG, WebP, BMP, GIF, and TIFF files up to 20 MB.
+
+Code RAG uses Ollama embeddings even when OpenRouter is selected as the chat provider, so an Ollama endpoint and embedding model must still be available for semantic retrieval.
+
+When `MODEL_PROVIDER=ollama`, OpenRouter fallback is off by default so an Ollama failure cannot unexpectedly use API credits. Set `OLLAMA_OPENROUTER_FALLBACK=true` only if you want to allow that fallback.
 
 ### Optional Tavily web search
 
@@ -170,9 +209,16 @@ To see the available CLI options:
 uv run codex-agent --help
 ```
 
-To install a global editable command instead, run `uv tool install --editable .` from this repository. Then change to the project you want the agent to work in and run `codex-agent`.
+To install or refresh the global editable command, run these from this repository:
 
-The selected workspace is where the workspace file tools operate and where `checkpoints.sqlite` is stored. The app also uses this directory as the working directory for Docker commands.
+```powershell
+uv tool install --editable . --force
+uv tool update-shell
+```
+
+Restart the terminal, change to the project you want the agent to work in, and run `codex-agent`. The command uses the current directory as its workspace; pass `--workspace` to select a different one.
+
+The selected workspace is where the workspace file tools operate, where `checkpoints.sqlite` and `.codex/chroma` are stored, and where Docker commands run. SQLite stores LangGraph checkpoints; Chroma stores embeddings only for code files selected for retrieval.
 
 ## Ollama on Kaggle (GPU) with a Cloudflare quick tunnel
 
@@ -204,9 +250,11 @@ Check the GPU and download a model. `gpt-oss:20b` needs substantial GPU memory; 
 !sleep 3
 !nvidia-smi --query-gpu=name,memory.total --format=csv
 !ollama pull gpt-oss:20b
+!ollama pull embeddinggemma-2:740m
+!ollama pull moondream:1.8b
 ```
 
-The agent model must be available on this Ollama server. You can download a different model with `ollama pull <model-name>` and use that name in `.env` later.
+The chat, embedding, and vision models must be available on this Ollama server. You can download a different chat model with `ollama pull <model-name>` and set it in `.env`; set `OLLAMA_EMBEDDING_MODEL` and `OLLAMA_VISION_MODEL` to models served by Kaggle.
 
 ### 2. Create a temporary Cloudflare tunnel
 
@@ -263,6 +311,7 @@ MODEL_PROVIDER=ollama
 OLLAMA_BASE_URL=https://your-current-name.trycloudflare.com
 OLLAMA_MODEL=gpt-oss:20b
 OLLAMA_CHAT_MODEL=gpt-oss:20b
+OLLAMA_NUM_CTX=16384
 ```
 
 Replace the example host with the URL from your active Kaggle session. Set the model names to a model you actually pulled in Kaggle. Save `.env`, then launch or restart the agent. Use `/models` to see model capabilities and other Ollama metadata, and `/model ollama:<model-name>` to switch models during a session.
@@ -337,9 +386,9 @@ Enter a normal request at the prompt to ask the agent to work on the project. Pr
 ## Project layout
 
 ```text
-agent/       Main agent, specialist agent definitions, and streaming
-mcp/         Workspace, Ollama, web, and project-operation tools
-sandbox/    Docker runner and sandbox image definition
+agent/       Main agent, specialist agents, streaming, and code RAG
+mcp/         Workspace MCP client and server
+sandbox/     Docker runner and language-specific sandbox images
 ui/          Terminal commands, theme, and rendering
 tests/       Unit tests
 main.py      CLI entry point

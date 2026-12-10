@@ -1,15 +1,17 @@
 [project]
-name = "project2"
+name = "codex-agent"
 version = "0.1.0"
-description = "A terminal coding assistant powered by Deep Agents, Ollama, and OpenRouter"
+description = "A workspace-scoped coding agent with MCP tools, sandboxed execution, and code retrieval"
+keywords = ["coding-agent", "mcp", "ollama", "rag", "developer-tools"]
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "chromadb>=1.0.0",
     "deepagents>=0.7.23",
     "fastmcp>=2.14.0",
     "langchain>=1.4.4",
-    "langchain-openrouter>=0.2.9",
     "langchain-ollama>=0.3.0",
+    "langchain-openrouter>=0.2.9",
     "langgraph>=1.2.14",
     "langgraph-checkpoint-sqlite>=3.1.1",
     "ollama>=0.6.3",

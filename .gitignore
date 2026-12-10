@@ -27,6 +27,8 @@ wheels/
 *.sqlite-*
 *.db
 *.log
+/.codex/chroma/
+/.uv-cache/
 
 # Editor and operating-system files
 .idea/

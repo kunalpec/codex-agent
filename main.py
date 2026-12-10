@@ -4,8 +4,11 @@ import json
 import os
 import re
 import warnings
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from runpy import run_path
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 from langchain_core._api.beta_decorator import LangChainBetaWarning
 
@@ -37,7 +40,29 @@ from ollama_config import ollama_chat_model
 from ui.theme import MUTED, WARNING, icon
 
 
-PROJECT_ROOT = Path(__file__).resolve().parent
+def _project_root() -> Path:
+    """Locate project assets when running from source or an editable install."""
+    module_root = Path(__file__).resolve().parent
+    if (module_root / "mcp" / "client.py").is_file():
+        return module_root
+
+    try:
+        direct_url = distribution("codex-agent").read_text("direct_url.json")
+        if direct_url:
+            source_url = json.loads(direct_url).get("url", "")
+            if source_url.startswith("file:"):
+                source_root = Path(
+                    url2pathname(urlparse(source_url).path)
+                ).resolve()
+                if (source_root / "mcp" / "client.py").is_file():
+                    return source_root
+    except (PackageNotFoundError, OSError, ValueError, json.JSONDecodeError):
+        pass
+
+    return module_root
+
+
+PROJECT_ROOT = _project_root()
 
 # The local folder is named `mcp`, which is also the MCP SDK package name.
 create_mcp_client = run_path(
@@ -52,6 +77,8 @@ def _tool_by_name(tools: list, name: str):
 def _tool_activity_label(name: str) -> str:
     labels = {
         "workspace_list_files": "Exploring workspace",
+        "workspace_list_images": "Finding workspace images",
+        "inspect_image": "Analyzing image with Ollama vision",
         "workspace_search_files": "Searching workspace",
         "workspace_read_file": "Reading project files",
         "workspace_write_file": "Updating project files",
@@ -292,6 +319,39 @@ async def _run_turn(
         console.print("Cancelled.", style=WARNING)
     except Exception as error:
         stop_live()
+        error_text = str(error)
+        cloudflare_timeout = (
+            model.startswith("ollama:")
+            and "524" in error_text
+            and "cloudflare" in error_text.casefold()
+        )
+        context_limit = (
+            model.startswith("ollama:")
+            and "context length" in error_text.casefold()
+            and ("prompt is longer" in error_text.casefold()
+                 or "context length currently available" in error_text.casefold())
+        )
+        if cloudflare_timeout:
+            render_error(
+                console,
+                "Ollama request timed out",
+                f"{type(error).__name__}: {error}",
+                "The Cloudflare tunnel timed out waiting for Ollama. Keep the "
+                "model loaded, use a smaller/faster chat model, or connect through "
+                "an endpoint without the quick-tunnel timeout.",
+            )
+            return
+        if context_limit:
+            render_error(
+                console,
+                "Ollama context window is too small",
+                f"{type(error).__name__}: {error}",
+                "The agent now requests a 16K context by default. Set "
+                "OLLAMA_NUM_CTX in .env to a value supported by your model and "
+                "available memory, then restart codex-agent. Use /new to start "
+                "with a clean conversation thread.",
+            )
+            return
         render_error(console, "Unexpected error", f"{type(error).__name__}: {error}")
         if debug:
             console.print_exception(show_locals=False)
@@ -307,11 +367,11 @@ async def main(workspace: Path | None = None, debug: bool = False) -> None:
     os.chdir(workspace)
     os.environ["MCP_WORKSPACE_ROOT"] = str(workspace)
     checkpoint_file = workspace / "checkpoints.sqlite"
-    provider = os.environ.get("MODEL_PROVIDER", "ollama").lower()
+    provider = os.environ.get("MODEL_PROVIDER", "ollama").strip().lower()
     model = os.environ.get(
         "OLLAMA_MODEL" if provider == "ollama" else "OPENROUTER_MODEL",
         "qwen3:8b" if provider == "ollama" else "openai/gpt-4o",
-    )
+    ).strip()
     if provider == "ollama" and model.startswith(("http://", "https://")):
         model = ollama_chat_model()
     thread_id = str(workspace)

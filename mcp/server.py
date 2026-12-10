@@ -19,6 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from ollama_config import ollama_base_url
+from agent.code_rag import search_codebase
 from sandbox.runner import DockerSandbox
 
 
@@ -31,6 +32,10 @@ DEFAULT_CHECK_COMMANDS = {
     "build": ["python", "-m", "build"],
     "security": ["pip-audit"],
 }
+IMAGE_SUFFIXES = {
+    ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff",
+}
+MAX_IMAGE_BYTES = 20_000_000
 
 mcp = FastMCP("coding-agent-workspace")
 sandbox = DockerSandbox(WORKSPACE_ROOT)
@@ -52,7 +57,11 @@ def _resolve_path(path: str) -> Path:
 
 def _is_ignored(path: Path, root: Path) -> bool:
     """Return whether a path is beneath a generated or version-control folder."""
-    return any(part in IGNORED_DIRECTORIES for part in path.relative_to(root).parts)
+    parts = path.relative_to(root).parts
+    return (
+        any(part in IGNORED_DIRECTORIES for part in parts)
+        or parts[:2] == (".codex", "chroma")
+    )
 
 
 def _run_sandbox_command(
@@ -133,13 +142,87 @@ def workspace_list_files(directory: str = ".", max_depth: int = 3) -> list[str]:
     files = []
     for path in root.rglob("*"):
         relative = path.relative_to(root)
-        if any(part in IGNORED_DIRECTORIES for part in relative.parts):
+        if _is_ignored(path, root):
             continue
         if len(relative.parts) > max_depth + 1:
             continue
         if path.is_file():
             files.append(path.relative_to(WORKSPACE_ROOT).as_posix())
     return sorted(files)
+
+
+@mcp.tool
+def workspace_list_images(
+    directory: str = ".", max_depth: int = 8, max_results: int = 200
+) -> list[str]:
+    """Find image files in the workspace without loading their contents."""
+    root = _resolve_path(directory)
+    if not root.is_dir():
+        raise NotADirectoryError(f"Not a directory: {directory}")
+
+    max_depth = max(0, min(max_depth, 12))
+    max_results = max(1, min(max_results, 1000))
+    matches = []
+    for path in root.rglob("*"):
+        if not path.is_file() or _is_ignored(path, WORKSPACE_ROOT):
+            continue
+        relative_to_search = path.relative_to(root)
+        if len(relative_to_search.parts) > max_depth + 1:
+            continue
+        if path.suffix.casefold() not in IMAGE_SUFFIXES:
+            continue
+        try:
+            resolved = path.resolve()
+            if not resolved.is_relative_to(WORKSPACE_ROOT):
+                continue
+            matches.append(resolved.relative_to(WORKSPACE_ROOT).as_posix())
+        except OSError:
+            continue
+        if len(matches) >= max_results:
+            break
+    return sorted(matches)
+
+
+@mcp.tool
+def inspect_image(
+    path: str,
+    prompt: str = "Describe this image and extract any visible text that is useful.",
+) -> dict[str, str]:
+    """Send one selected workspace image to the configured Ollama vision model."""
+    target = _resolve_path(path)
+    if not target.is_file():
+        raise FileNotFoundError(f"Image file not found: {path}")
+    if target.suffix.casefold() not in IMAGE_SUFFIXES:
+        suffix = target.suffix or "(no extension)"
+        raise ValueError(f"Unsupported image format: {suffix}")
+    if not prompt.strip():
+        raise ValueError("Image prompt cannot be empty.")
+    size = target.stat().st_size
+    if size > MAX_IMAGE_BYTES:
+        raise ValueError("Image is larger than the 20 MB inspection limit.")
+
+    model = os.environ.get("OLLAMA_VISION_MODEL", "moondream:1.8b").strip()
+    if not model:
+        model = "moondream:1.8b"
+    try:
+        response = Client(host=ollama_base_url()).generate(
+            model=model,
+            prompt=prompt.strip(),
+            images=[target.read_bytes()],
+        )
+    except Exception as error:
+        if getattr(error, "status_code", None) == 404:
+            raise RuntimeError(
+                f"Ollama vision model '{model}' is unavailable. Pull it on the "
+                "configured Ollama server with `ollama pull moondream:1.8b`."
+            ) from error
+        raise RuntimeError(f"Ollama image inspection failed: {error}") from error
+
+    return {
+        "path": target.relative_to(WORKSPACE_ROOT).as_posix(),
+        "model": model,
+        "text": getattr(response, "response", ""),
+    }
 
 
 @mcp.tool
@@ -257,9 +340,7 @@ def workspace_search_files(query: str, directory: str = ".") -> list[str]:
 
     matches = []
     for path in root.rglob("*"):
-        if not path.is_file() or any(
-            part in IGNORED_DIRECTORIES for part in path.relative_to(root).parts
-        ):
+        if not path.is_file() or _is_ignored(path, root):
             continue
         try:
             resolved = path.resolve()
@@ -348,6 +429,25 @@ def get_project_info() -> dict[str, str]:
         "workspace_root": ".",
         "platform": os.name,
     }
+
+
+@mcp.tool
+def search_codebase_rag(
+    query: str, paths: list[str], limit: int = 6
+) -> list[dict[str, object]]:
+    """Index only selected workspace files and retrieve relevant code chunks.
+
+    Choose a few relevant source or documentation paths first. At most 12 files
+    are indexed per call. Chroma stores vectors under .codex/chroma; SQLite is
+    reserved for agent checkpoints.
+    """
+    if not query.strip():
+        raise ValueError("Query cannot be empty.")
+    relative_paths = [
+        _resolve_path(path).relative_to(WORKSPACE_ROOT).as_posix()
+        for path in paths
+    ]
+    return search_codebase(WORKSPACE_ROOT, query, relative_paths, limit)
 
 
 @mcp.tool

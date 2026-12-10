@@ -160,6 +160,13 @@ async def handle_command(raw: str, context: CommandContext) -> str:
             console.print(Text(f"Could not load Ollama models: {error}"), style=WARNING)
     elif command == "workspace":
         console.print(Text(f"Workspace: {context.workspace}"))
+        checkpoint_file = context.workspace / "checkpoints.sqlite"
+        console.print(Text(f"SQLite checkpoints: {checkpoint_file}"))
+        chroma_dir = context.workspace / ".codex" / "chroma"
+        rag_status = (
+            "ready" if chroma_dir.is_dir() else "created on first RAG search"
+        )
+        console.print(Text(f"Chroma RAG index: {chroma_dir} ({rag_status})"))
         entries = sorted(
             islice(context.workspace.iterdir(), 31),
             key=lambda path: path.name.casefold(),
